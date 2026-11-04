@@ -73,9 +73,23 @@ final class Model: ObservableObject {
         panel.prompt = "Add"
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK else { return }
-        for url in panel.urls where !settings.apps.contains(url.path) {
-            settings.apps.append(url.path)
-        }
+        add(paths: panel.urls.map(\.path))
+    }
+
+    /// Running apps with a Dock presence. Background services and agents are excluded.
+    func runningApps() -> [String] {
+        let own = Bundle.main.bundlePath
+        let paths = NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular }
+            .compactMap { $0.bundleURL?.path }
+            .filter { $0 != own && !settings.apps.contains($0) }
+        return Array(Set(paths)).sorted { appName($0).lowercased() < appName($1).lowercased() }
+    }
+
+    func add(paths: [String]) {
+        let new = paths.filter { !settings.apps.contains($0) }
+        guard !new.isEmpty else { return }
+        settings.apps.append(contentsOf: new)
         settings.apps.sort { appName($0).lowercased() < appName($1).lowercased() }
         if connected { Task { await reconnect() } }
     }
@@ -127,6 +141,12 @@ final class Model: ObservableObject {
 
     func icon(_ path: String) -> NSImage {
         NSWorkspace.shared.icon(forFile: path)
+    }
+
+    func menuIcon(_ path: String) -> NSImage {
+        let image = NSWorkspace.shared.icon(forFile: path)
+        image.size = NSSize(width: 16, height: 16)
+        return image
     }
 
     private func perform(_ work: @escaping () async throws -> Void) async {

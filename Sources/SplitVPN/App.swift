@@ -136,7 +136,27 @@ struct ContentView: View {
                 }
                 .frame(minHeight: 120, maxHeight: 360)
             }
-            Button("Add apps…") { model.addApps() }
+            HStack {
+                Menu("Add running app") {
+                    let running = model.runningApps()
+                    if running.isEmpty {
+                        Text("No other apps running")
+                    }
+                    ForEach(running, id: \.self) { path in
+                        Button {
+                            model.add(paths: [path])
+                        } label: {
+                            Label {
+                                Text(model.appName(path))
+                            } icon: {
+                                Image(nsImage: model.menuIcon(path))
+                            }
+                        }
+                    }
+                }
+                .fixedSize()
+                Button("Choose from Applications…") { model.addApps() }
+            }
         }
     }
 
