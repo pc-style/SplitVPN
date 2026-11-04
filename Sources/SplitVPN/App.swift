@@ -1,10 +1,15 @@
 import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        F.registerFonts()
+    }
+
     // Closing the window quits the app. The tunnel keeps running until you switch it off.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
+#if !SNAPSHOT
 @main
 struct SplitVPNApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
@@ -12,162 +17,343 @@ struct SplitVPNApp: App {
 
     var body: some Scene {
         Window("SplitVPN", id: "main") {
-            ContentView().environmentObject(model)
+            RootView()
+                .environmentObject(model)
+                .preferredColorScheme(.dark)
         }
+        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Choose an App File…") { model.chooseAppFile() }
+                    .keyboardShortcut("o")
+                    .disabled(model.showOnboarding)
+            }
+        }
     }
 }
 
-struct ContentView: View {
+#endif
+
+struct RootView: View {
     @EnvironmentObject var model: Model
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            header
-            Divider()
-            if model.hasKey {
-                serverSection
-                Divider()
-                appsSection
+        Group {
+            if model.showOnboarding {
+                OnboardingView().frame(width: 560, height: 520)
             } else {
-                setupSection
+                MainView().frame(minWidth: 960, idealWidth: 960, minHeight: 640, idealHeight: 640)
             }
-            if let error = model.error {
-                Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
-            }
-            if model.connected || model.error != nil, !model.log.isEmpty {
-                Text(model.log)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(6)
-                    .textSelection(.enabled)
-            }
-            Divider()
-            footer
         }
-        .padding(20)
-        .frame(width: 440)
+        .background(C.ground)
+        .ignoresSafeArea()
     }
+}
 
-    private var header: some View {
-        HStack {
-            Circle()
-                .fill(model.connected ? Color.green : Color.secondary.opacity(0.4))
-                .frame(width: 9, height: 9)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(model.connected ? "Connected" : "Disconnected").font(.headline)
-                if let s = model.settings.server {
-                    Text("\(s.hostname) · \(s.country) · load \(s.load)%")
-                        .font(.caption).foregroundStyle(.secondary)
+// MARK: Menu anchoring
+
+struct MenuAnchorKey: PreferenceKey {
+    static var defaultValue: [OpenMenu: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [OpenMenu: Anchor<CGRect>], nextValue: () -> [OpenMenu: Anchor<CGRect>]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+struct MainView: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        HStack(spacing: 0) {
+            SidebarView()
+                .frame(width: 304)
+                .overlay(alignment: .trailing) { C.border.frame(width: 1) }
+            AppsPane()
+        }
+        .overlayPreferenceValue(MenuAnchorKey.self) { anchors in
+            GeometryReader { geo in
+                if let menu = model.openMenu, let anchor = anchors[menu] {
+                    let rect = geo[anchor]
+                    ZStack(alignment: .topLeading) {
+                        Color.black.opacity(0.001)
+                            .onTapGesture { model.openMenu = nil }
+                        switch menu {
+                        case .country:
+                            CountryPicker()
+                                .frame(width: 312)
+                                .offset(x: rect.minX, y: rect.maxY + 6)
+                        case .addApp:
+                            AddAppMenu()
+                                .frame(width: 340)
+                                .offset(x: rect.maxX - 340, y: rect.maxY + 8)
+                        }
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
                 }
             }
-            Spacer()
-            if model.busy { ProgressView().controlSize(.small) }
-            Toggle("", isOn: Binding(get: { model.connected }, set: { _ in Task { await model.toggle() } }))
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .disabled(model.busy || !model.hasKey)
         }
+        .onExitCommand { model.openMenu = nil }
     }
+}
 
-    private var setupSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Setup").font(.subheadline.bold())
-            Text("In your Nord account: NordVPN → Manual setup → generate an access token, then paste it here. Only the derived WireGuard key is saved; the token is not stored.")
-                .font(.caption).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Link("Open Nord dashboard", destination: URL(string: "https://my.nordaccount.com/dashboard/nordvpn/manual-configuration/")!)
-                .font(.caption)
-            HStack {
-                SecureField("Access token", text: $model.token)
-                Button("Save") {
-                    Task {
-                        await model.saveToken(model.token)
-                        if model.hasKey { model.token = "" }
+// MARK: Sidebar
+
+struct SidebarView: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        let status = model.status
+        VStack(alignment: .leading, spacing: 0) {
+            // Room for the window's traffic lights.
+            Color.clear.frame(height: 12)
+
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(status.title)
+                            .font(F.title)
+                            .foregroundStyle(status.isError ? C.error : C.text)
+                            .lineLimit(2)
+                        Text(status.detail)
+                            .font(F.body)
+                            .foregroundStyle(C.muted)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 12)
+                    SoftSwitch(state: model.switchState) { model.toggle() }
+                }
+                if !status.actions.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(status.actions, id: \.self) { ActionButton(action: $0) }
                     }
                 }
-                .disabled(model.token.isEmpty || model.busy)
+            }
+            .padding(.top, 26)
+            .padding(.bottom, 24)
+            .animation(.easeOut(duration: 0.15), value: status.title)
+
+            VStack(spacing: 0) {
+                Button { model.openMenu = model.openMenu == .country ? nil : .country } label: {
+                    HStack {
+                        Text("Country").foregroundStyle(C.muted)
+                        Spacer()
+                        Text(model.countryName ?? "Fastest").foregroundStyle(C.text)
+                        UpDownChevron().stroke(C.muted, style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+                            .frame(width: 10, height: 14)
+                    }
+                    .font(F.body)
+                    .padding(.horizontal, 16)
+                    .frame(height: 48)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .anchorPreference(key: MenuAnchorKey.self, value: .bounds) { [.country: $0] }
+
+                C.border.frame(height: 1)
+
+                HStack {
+                    Text("VPN IP").font(F.body).foregroundStyle(C.muted)
+                    Spacer()
+                    Text(model.phase == .connected ? (model.vpnIP ?? "…") : "—")
+                        .font(F.mono)
+                        .foregroundStyle(C.textSoft)
+                        .textSelection(.enabled)
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 48)
+            }
+            .surface(16)
+
+            if let notice = model.notice {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(notice.title).font(F.body).foregroundStyle(C.text)
+                    Text(notice.detail).font(F.body).foregroundStyle(C.muted)
+                }
+                .padding(.top, 16)
+                .transition(.opacity)
+            }
+
+            Spacer(minLength: 0)
+
+            HStack {
+                Text("Nord account").font(F.body).foregroundStyle(C.muted)
+                Spacer()
+                Button("Change token") { model.beginTokenChange() }
+                    .buttonStyle(SecondaryButton())
             }
         }
+        .padding(.horizontal, 24)
+        .padding(.top, 16)
+        .padding(.bottom, 24)
     }
+}
 
-    private var serverSection: some View {
-        HStack {
-            Picker("Country", selection: Binding(
-                get: { model.settings.countryId ?? 0 },
-                set: { model.settings.countryId = $0 == 0 ? nil : $0; Task { await model.pickServer() } }
-            )) {
-                Text("Fastest").tag(0)
-                ForEach(model.countries) { c in Text(c.name).tag(c.id) }
-            }
-            Button {
-                Task { await model.pickServer() }
-            } label: { Image(systemName: "arrow.clockwise") }
-                .help("Pick a new recommended server")
-                .disabled(model.busy)
+struct ActionButton: View {
+    @EnvironmentObject var model: Model
+    var action: Action
+
+    var body: some View {
+        switch action {
+        case .pasteToken:
+            Button("Paste new token") { model.perform(action) }.buttonStyle(PrimaryButton())
+        case .cancel:
+            Button("Cancel") { model.perform(action) }.buttonStyle(SecondaryButton())
+        case .retry:
+            Button("Try again") { model.perform(action) }.buttonStyle(SecondaryButton())
+        case .useFastest:
+            Button("Use fastest") { model.perform(action) }.buttonStyle(SecondaryButton())
+        case .useNormalConnection:
+            Button("Use normal connection") { model.perform(action) }.buttonStyle(SecondaryButton())
         }
     }
+}
 
-    private var appsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Picker("", selection: Binding(get: { model.settings.mode }, set: { model.setMode($0) })) {
-                ForEach(RouteMode.allCases, id: \.self) { Text($0.label).tag($0) }
+/// M2 5 l3-3 3 3 M2 9 l3 3 3-3 in a 10x14 box.
+struct UpDownChevron: Shape {
+    func path(in r: CGRect) -> Path {
+        var p = Path()
+        let sx = r.width / 10, sy = r.height / 14
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: r.minX + x * sx, y: r.minY + y * sy) }
+        p.move(to: pt(2, 5)); p.addLine(to: pt(5, 2)); p.addLine(to: pt(8, 5))
+        p.move(to: pt(2, 9)); p.addLine(to: pt(5, 12)); p.addLine(to: pt(8, 9))
+        return p
+    }
+}
+
+// MARK: Apps pane
+
+struct AppsPane: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                ModePicker()
+                Spacer()
+                Text(model.onVPNLabel).font(F.body).foregroundStyle(C.muted)
             }
-            .labelsHidden()
-            .pickerStyle(.radioGroup)
+            .padding(.bottom, 16)
 
-            if model.settings.apps.isEmpty {
-                Text("No apps yet.").font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                SearchField(placeholder: "Search apps", text: $model.appSearch)
+                Button { model.openMenu = model.openMenu == .addApp ? nil : .addApp } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
+                        Text("Add app")
+                    }
+                    .font(F.body)
+                    .foregroundStyle(C.textSoft)
+                    .padding(.horizontal, 14)
+                    .frame(height: 40)
+                    .surface(8, fill: model.openMenu == .addApp ? C.raised : C.surface,
+                             stroke: model.openMenu == .addApp ? C.borderStrong : C.border)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .anchorPreference(key: MenuAnchorKey.self, value: .bounds) { [.addApp: $0] }
+            }
+            .padding(.bottom, 16)
+
+            AppList()
+        }
+        .padding(.horizontal, 32)
+        .padding(.top, 56)
+        .padding(.bottom, 24)
+    }
+}
+
+struct ModePicker: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(RouteMode.allCases, id: \.self) { mode in
+                let selected = model.settings.mode == mode
+                Button { model.setMode(mode) } label: {
+                    Text(mode.label)
+                        .font(selected ? F.bodyMedium : F.body)
+                        .foregroundStyle(selected ? C.text : C.muted)
+                        .padding(.horizontal, 14)
+                        .frame(height: 30)
+                        .background {
+                            if selected {
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(C.raised)
+                                    .shadow(color: .black.opacity(0.4), radius: 1, y: 1)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .surface(10)
+        .animation(.easeOut(duration: 0.15), value: model.settings.mode)
+    }
+}
+
+struct AppList: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        let apps = model.visibleApps
+        Group {
+            if apps.isEmpty {
+                VStack(spacing: 4) {
+                    Text(model.settings.apps.isEmpty ? "No apps yet" : "No matches")
+                        .font(F.body).foregroundStyle(C.text)
+                    Text(model.settings.apps.isEmpty ? "Add the apps you want to route." : "Try a different name.")
+                        .font(F.body).foregroundStyle(C.muted)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    VStack(spacing: 4) {
-                        ForEach(model.settings.apps, id: \.self) { path in
-                            HStack {
-                                Image(nsImage: model.icon(path)).resizable().frame(width: 20, height: 20)
-                                Text(model.appName(path))
-                                Spacer()
-                                Button {
-                                    model.removeApp(path)
-                                } label: { Image(systemName: "minus.circle") }
-                                    .buttonStyle(.borderless)
-                            }
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(apps.enumerated()), id: \.element.path) { index, entry in
+                            AppRow(entry: entry, isLast: index == apps.count - 1)
                         }
                     }
                 }
-                .frame(minHeight: 120, maxHeight: 360)
-            }
-            HStack {
-                Menu("Add running app") {
-                    let running = model.runningApps()
-                    if running.isEmpty {
-                        Text("No other apps running")
-                    }
-                    ForEach(running, id: \.self) { path in
-                        Button {
-                            model.add(paths: [path])
-                        } label: {
-                            Label {
-                                Text(model.appName(path))
-                            } icon: {
-                                Image(nsImage: model.menuIcon(path))
-                            }
-                        }
-                    }
-                }
-                .fixedSize()
-                Button("Choose from Applications…") { model.addApps() }
+                .scrollIndicators(.never)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .surface(16)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
+}
 
-    private var footer: some View {
-        HStack {
-            if model.hasKey {
-                Button("Forget key") { model.forgetKey() }
-                    .buttonStyle(.borderless).font(.caption)
-                    .disabled(model.connected)
-            }
-            Spacer()
+struct AppRow: View {
+    @EnvironmentObject var model: Model
+    var entry: AppEntry
+    var isLast: Bool
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Checkbox(checked: entry.enabled)
+            Image(nsImage: model.icon(entry.path))
+                .resizable()
+                .frame(width: 28, height: 28)
+            Text(model.appName(entry.path))
+                .font(F.body)
+                .foregroundStyle(C.text)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(model.running.contains(entry.path) ? "Running" : "")
+                .font(F.body)
+                .foregroundStyle(C.muted)
+                .frame(width: 72, alignment: .trailing)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 52)
+        .overlay(alignment: .bottom) { if !isLast { C.rowLine.frame(height: 1) } }
+        .contentShape(Rectangle())
+        .onTapGesture { model.toggleApp(entry.path) }
+        .contextMenu {
+            Button("Show in Finder") { NSWorkspace.shared.selectFile(entry.path, inFileViewerRootedAtPath: "") }
+            Button("Remove from List") { model.removeApp(entry.path) }
         }
     }
 }

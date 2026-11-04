@@ -6,7 +6,8 @@ cd "$(dirname "$0")"
 swift build -c release
 APP="$HOME/Applications/SplitVPN.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp Resources/JetBrainsMono-Regular.ttf Resources/JetBrainsMono-OFL.txt "$APP/Contents/Resources/"
 cp .build/release/SplitVPN "$APP/Contents/MacOS/SplitVPN"
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

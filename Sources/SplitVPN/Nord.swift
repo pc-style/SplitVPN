@@ -79,3 +79,48 @@ enum NordAPI {
                       country: raw.locations.first?.country.name ?? "", load: raw.load)
     }
 }
+
+extension NordAPI {
+    struct Insights: Decodable {
+        let ip: String
+        let country: String?
+        let protected: Bool?
+    }
+
+    /// Asks Nord what IP a request arrives from, sent through the tunnel's local SOCKS probe port.
+    static func insightsThroughTunnel(port: Int) async throws -> Insights {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 6
+        config.connectionProxyDictionary = [
+            kCFNetworkProxiesSOCKSEnable as String: 1,
+            kCFNetworkProxiesSOCKSProxy as String: "127.0.0.1",
+            kCFNetworkProxiesSOCKSPort as String: port,
+        ]
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        let (data, _) = try await session.data(from: base.appending(path: "helpers/ips/insights"))
+        return try JSONDecoder().decode(Insights.self, from: data)
+    }
+
+    /// Round trip to a server in ms, using the system ping.
+    static func ping(_ ip: String) async -> Int? {
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/sbin/ping")
+                p.arguments = ["-c", "1", "-t", "2", ip]
+                let pipe = Pipe()
+                p.standardOutput = pipe
+                p.standardError = FileHandle.nullDevice
+                guard (try? p.run()) != nil else { return cont.resume(returning: nil) }
+                let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                p.waitUntilExit()
+                guard let r = out.range(of: #"time=([\d.]+)"#, options: .regularExpression) else {
+                    return cont.resume(returning: nil)
+                }
+                let ms = Double(out[r].dropFirst(5)).map { Int($0.rounded()) }
+                cont.resume(returning: ms)
+            }
+        }
+    }
+}
