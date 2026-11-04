@@ -236,10 +236,9 @@ final class Model: ObservableObject {
                 throw NordError.noServer
             }
             settings.server = server
+            if !Tunnel.helperReady { try Tunnel.installHelper() }
             let apps = settings.apps.filter(\.enabled).map(\.path)
-            try Tunnel.write(config: Tunnel.config(privateKey: key, server: server, apps: apps, mode: settings.mode))
-            try Tunnel.check()
-            try Tunnel.start()
+            try Tunnel.start(privateKey: key, server: server, apps: apps, mode: settings.mode)
             if cancelRequested {
                 try? Tunnel.stop()
                 phase = .off
@@ -279,7 +278,7 @@ final class Model: ObservableObject {
         cancelRequested = true
     }
 
-    /// Apply routing changes. Batches quick successive edits into one restart (one password prompt).
+    /// Apply routing changes. Batches quick successive edits into one restart.
     private func reconnectSoon() {
         guard phase == .connected else { return }
         reconnectTask?.cancel()

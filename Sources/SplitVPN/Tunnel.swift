@@ -30,7 +30,10 @@ enum TunnelError: LocalizedError {
     }
 }
 
+/// Runs the tunnel through the root helper (Resources/helper). The helper is installed once
+/// with an admin prompt; after that sudo lets this user run only that helper, without a password.
 enum Tunnel {
+    /// Per-user app data (settings).
     static let dir: URL = {
         let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appending(path: "SplitVPN")
@@ -38,126 +41,84 @@ enum Tunnel {
                                                  attributes: [.posixPermissions: 0o700])
         return url
     }()
-    static var configURL: URL { dir.appending(path: "config.json") }
-    static var logURL: URL { dir.appending(path: "sing-box.log") }
-    static var pidURL: URL { dir.appending(path: "sing-box.pid") }
-    /// Local SOCKS port that always goes through the VPN, so the app can check the tunnel works.
+
     static let probePort = 17891
+    private static let ctl = "/usr/local/libexec/splitvpn/splitvpn-ctl"
+    private static let pidPath = "/Library/Application Support/SplitVPN/sing-box.pid"
+    /// Where versions before the helper kept their pid file.
+    private static var legacyPid: URL { dir.appending(path: "sing-box.pid") }
 
     static var singBox: String? {
         ["/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box"]
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    static func config(privateKey: String, server: Server, apps: [String], mode: RouteMode) -> [String: Any] {
-        // Match the whole bundle so helper processes (Chrome Helper, Electron renderers) are included.
-        let patterns = apps.map { "^" + NSRegularExpression.escapedPattern(for: $0.hasSuffix("/") ? $0 : $0 + "/") }
-        let (matched, other) = mode == .onlySelected ? ("nord", "direct") : ("direct", "nord")
+    static var helperReady: Bool {
+        FileManager.default.isExecutableFile(atPath: ctl) && run("/usr/bin/sudo", ["-n", ctl, "ping"]).status == 0
+    }
 
-        var rules: [[String: Any]] = [
-            ["inbound": ["probe"], "outbound": "nord"],
-            // Keep Tailscale and local networks off the VPN.
-            ["ip_cidr": ["100.64.0.0/10", "fd7a:115c:a1e0::/48"], "outbound": "direct"],
-            ["ip_is_private": true, "outbound": "direct"],
-        ]
-        if !patterns.isEmpty {
-            rules.append(["process_path_regex": patterns, "outbound": matched])
+    /// One admin prompt: copies the helper and sing-box into root-owned locations and adds the sudo rule.
+    static func installHelper() throws {
+        guard let bin = singBox else { throw TunnelError.singBoxMissing }
+        guard let script = Bundle.main.path(forResource: "install-helper", ofType: "sh", inDirectory: "helper") else {
+            throw TunnelError.adminFailed("The helper files are missing from the app bundle. Rebuild with build.sh.")
         }
-
-        return [
-            "log": ["level": "info", "timestamp": true],
-            "dns": ["servers": [["type": "local", "tag": "local"]]],
-            "inbounds": [[
-                "type": "tun", "tag": "tun-in",
-                "address": ["172.19.0.1/30"],
-                "mtu": 1420,
-                "auto_route": true,
-                "strict_route": false,
-                "stack": "system",
-            ], [
-                "type": "socks", "tag": "probe",
-                "listen": "127.0.0.1",
-                "listen_port": probePort,
-            ]],
-            "endpoints": [[
-                "type": "wireguard", "tag": "nord",
-                "mtu": 1420,
-                "address": ["10.5.0.2/32"],
-                "private_key": privateKey,
-                "peers": [[
-                    "address": server.ip,
-                    "port": 51820,
-                    "public_key": server.publicKey,
-                    "allowed_ips": ["0.0.0.0/0", "::/0"],
-                    "persistent_keepalive_interval": 25,
-                ]],
-            ]],
-            "outbounds": [["type": "direct", "tag": "direct"]],
-            "route": [
-                "auto_detect_interface": true,
-                "find_process": true,
-                "default_domain_resolver": "local",
-                "rules": rules,
-                "final": other,
-            ],
-        ]
+        try admin("/bin/sh \(q(script)) \(q(NSUserName())) \(q(bin)) \(q(legacyPid.path))")
+        guard helperReady else { throw TunnelError.adminFailed("The helper didn't install correctly.") }
     }
 
-    static func write(config: [String: Any]) throws {
-        let data = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        try data.write(to: configURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+    struct Params: Encodable {
+        let private_key: String
+        let public_key: String
+        let server_ip: String
+        let apps: [String]
+        let mode: String
     }
 
-    static func check() throws {
-        guard let bin = singBox else { throw TunnelError.singBoxMissing }
-        let (status, out) = run(bin, ["check", "-c", configURL.path])
-        if status != 0 { throw TunnelError.invalidConfig(out.trimmingCharacters(in: .whitespacesAndNewlines)) }
-    }
-
-    static func start() throws {
-        guard let bin = singBox else { throw TunnelError.singBoxMissing }
-        // One admin shell: stop the old instance, start the new one, then wait until traffic
-        // actually flows through the tunnel. If it never does, clean up and exit 3.
-        let probe = "/usr/bin/curl -s -o /dev/null --max-time 2 --socks5-hostname 127.0.0.1:\(probePort) https://api.nordvpn.com/v1/helpers/ips/insights"
-        let cmd = [
-            killCmd,
-            "sleep 0.5",
-            "\(q(bin)) run -c \(q(configURL.path)) > \(q(logURL.path)) 2>&1 < /dev/null & echo $! > \(q(pidURL.path))",
-            "i=0; while [ $i -lt 12 ]; do if \(probe); then exit 0; fi; sleep 1; i=$((i+1)); done",
-            killCmd,
-            "exit 3",
-        ].joined(separator: " ; ")
-        try admin(cmd)
+    static func start(privateKey: String, server: Server, apps: [String], mode: RouteMode) throws {
+        let params = Params(private_key: privateKey, public_key: server.publicKey, server_ip: server.ip,
+                            apps: apps, mode: mode.rawValue)
+        let input = try JSONEncoder().encode(params)
+        let result = run("/usr/bin/sudo", ["-n", ctl, "start"], input: input)
+        switch result.status {
+        case 0: return
+        case 3: throw TunnelError.unreachable
+        case 4: throw TunnelError.invalidConfig(result.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        default: throw TunnelError.adminFailed(result.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
     }
 
     static func stop() throws {
-        try admin(killCmd)
-    }
-
-    /// Kill via the pid file. pkill -f would also match the admin shell running this command.
-    private static var killCmd: String {
-        "if [ -f \(q(pidURL.path)) ]; then kill $(cat \(q(pidURL.path))) 2>/dev/null; rm -f \(q(pidURL.path)); fi ; true"
+        if FileManager.default.fileExists(atPath: legacyPid.path) && !helperReady {
+            // The installer also stops the old tunnel, so this is the only password prompt.
+            try installHelper()
+        } else if FileManager.default.fileExists(atPath: legacyPid.path) {
+            let pid = q(legacyPid.path)
+            try admin("if [ -f \(pid) ]; then kill $(cat \(pid)) 2>/dev/null; rm -f \(pid); fi ; true")
+        }
+        if FileManager.default.isExecutableFile(atPath: ctl) {
+            let result = run("/usr/bin/sudo", ["-n", ctl, "stop"])
+            if result.status != 0 { throw TunnelError.adminFailed(result.output) }
+        }
     }
 
     static var isRunning: Bool {
-        let (status, _) = run("/usr/bin/pgrep", ["-f", "sing-box run -c " + configURL.path])
-        return status == 0
-    }
-
-    /// Tunnels started by older versions have no probe port, so a failed probe means nothing.
-    static var hasProbe: Bool {
-        (try? String(contentsOf: configURL, encoding: .utf8))?.contains("\"probe\"") ?? false
+        run("/usr/bin/pgrep", ["-f", "sing-box run -c"]).status == 0
     }
 
     /// When the running tunnel was started (the pid file is written at launch).
     static var startedAt: Date? {
-        (try? FileManager.default.attributesOfItem(atPath: pidURL.path))?[.modificationDate] as? Date
+        for path in [pidPath, legacyPid.path] {
+            if let date = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date {
+                return date
+            }
+        }
+        return nil
     }
 
-    static func logTail(_ lines: Int = 6) -> String {
-        guard let text = try? String(contentsOf: logURL, encoding: .utf8) else { return "" }
-        return text.split(separator: "\n").suffix(lines).joined(separator: "\n")
+    /// Tunnels started by older versions have no probe port, so a failed probe means nothing.
+    static var hasProbe: Bool {
+        FileManager.default.fileExists(atPath: pidPath)
     }
 
     // MARK: helpers
@@ -166,30 +127,31 @@ enum Tunnel {
 
     private static func admin(_ shell: String) throws {
         let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "do shell script \"\(escaped)\" with prompt \"SplitVPN needs to change network routes.\" with administrator privileges"
+        let script = "do shell script \"\(escaped)\" with prompt \"SplitVPN needs to set up its network helper. You'll only be asked once.\" with administrator privileges"
         var err: NSDictionary?
         NSAppleScript(source: script)?.executeAndReturnError(&err)
         if let err {
-            switch err[NSAppleScript.errorNumber] as? Int {
-            case -128: throw TunnelError.adminCancelled
-            case 3: throw TunnelError.unreachable
-            default: break
-            }
-            let msg = err[NSAppleScript.errorMessage] as? String ?? "Admin authorization failed."
-            throw TunnelError.adminFailed(msg)
+            if (err[NSAppleScript.errorNumber] as? Int) == -128 { throw TunnelError.adminCancelled }
+            throw TunnelError.adminFailed(err[NSAppleScript.errorMessage] as? String ?? "Admin authorization failed.")
         }
     }
 
     @discardableResult
-    private static func run(_ path: String, _ args: [String]) -> (Int32, String) {
+    private static func run(_ path: String, _ args: [String], input: Data? = nil) -> (status: Int32, output: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        let inPipe = Pipe()
+        p.standardInput = input == nil ? FileHandle.nullDevice : inPipe
         do { try p.run() } catch { return (-1, error.localizedDescription) }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        if let input {
+            inPipe.fileHandleForWriting.write(input)
+            try? inPipe.fileHandleForWriting.close()
+        }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         return (p.terminationStatus, String(decoding: data, as: UTF8.self))
     }
