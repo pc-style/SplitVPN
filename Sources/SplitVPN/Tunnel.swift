@@ -88,18 +88,22 @@ enum Tunnel {
         }
     }
 
-    static func stop() throws {
-        if FileManager.default.fileExists(atPath: legacyPid.path) && !helperReady {
+    /// Stops a tunnel started before the helper existed. Uses an admin prompt, so call on the main thread.
+    static func stopLegacyIfNeeded() throws {
+        guard FileManager.default.fileExists(atPath: legacyPid.path) else { return }
+        if !helperReady {
             // The installer also stops the old tunnel, so this is the only password prompt.
             try installHelper()
-        } else if FileManager.default.fileExists(atPath: legacyPid.path) {
+        } else {
             let pid = q(legacyPid.path)
             try admin("if [ -f \(pid) ]; then kill $(cat \(pid)) 2>/dev/null; rm -f \(pid); fi ; true")
         }
-        if FileManager.default.isExecutableFile(atPath: ctl) {
-            let result = run("/usr/bin/sudo", ["-n", ctl, "stop"])
-            if result.status != 0 { throw TunnelError.adminFailed(result.output) }
-        }
+    }
+
+    static func stop() throws {
+        guard FileManager.default.isExecutableFile(atPath: ctl) else { return }
+        let result = run("/usr/bin/sudo", ["-n", ctl, "stop"])
+        if result.status != 0 { throw TunnelError.adminFailed(result.output) }
     }
 
     static var isRunning: Bool {

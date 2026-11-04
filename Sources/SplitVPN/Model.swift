@@ -104,6 +104,8 @@ final class Model: ObservableObject {
     private var serverCache: [Int: Server] = [:]
     private var tokenTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    /// Routing changed while a connect was in flight; restart once it's up.
+    private var routingChangedWhileConnecting = false
     private let pathMonitor = NWPathMonitor()
 
     /// Preview instance for snapshots: no keychain, files, timers or network.
@@ -235,18 +237,31 @@ final class Model: ObservableObject {
             } else {
                 throw NordError.noServer
             }
+            if cancelRequested { phase = Tunnel.isRunning ? .connected : .off; return }
             settings.server = server
             if !Tunnel.helperReady { try Tunnel.installHelper() }
+            if cancelRequested { phase = Tunnel.isRunning ? .connected : .off; return }
+            routingChangedWhileConnecting = false
             let apps = settings.apps.filter(\.enabled).map(\.path)
-            try Tunnel.start(privateKey: key, server: server, apps: apps, mode: settings.mode)
+            let mode = settings.mode
+            // The helper waits until traffic flows (up to ~40 s), so keep it off the main thread.
+            try await Task.detached {
+                try Tunnel.start(privateKey: key, server: server, apps: apps, mode: mode)
+            }.value
             if cancelRequested {
-                try? Tunnel.stop()
+                try? await Task.detached { try Tunnel.stop() }.value
                 phase = .off
                 return
             }
             phase = .connected
             now = Date()
+            if routingChangedWhileConnecting {
+                routingChangedWhileConnecting = false
+                reconnectSoon()
+            }
             await probe()
+        } catch where cancelRequested {
+            phase = Tunnel.isRunning ? .connected : .off
         } catch TunnelError.adminCancelled {
             phase = Tunnel.isRunning ? .connected : .off
         } catch TunnelError.unreachable {
@@ -263,8 +278,12 @@ final class Model: ObservableObject {
     }
 
     func disconnect() async {
+        reconnectTask?.cancel()
+        reconnectTask = nil
         do {
-            try Tunnel.stop()
+            // A tunnel from an older version needs the one-time helper install (admin prompt, main thread).
+            try Tunnel.stopLegacyIfNeeded()
+            try await Task.detached { try Tunnel.stop() }.value
             phase = .off
             vpnIP = nil
             dropped = false
@@ -280,11 +299,12 @@ final class Model: ObservableObject {
 
     /// Apply routing changes. Batches quick successive edits into one restart.
     private func reconnectSoon() {
+        if phase == .connecting { routingChangedWhileConnecting = true; return }
         guard phase == .connected else { return }
         reconnectTask?.cancel()
         reconnectTask = Task {
             try? await Task.sleep(for: .seconds(1.2))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, phase == .connected else { return }
             await connect()
         }
     }
@@ -298,7 +318,8 @@ final class Model: ObservableObject {
     func chooseCountry(_ id: Int?) {
         openMenu = nil
         countrySearch = ""
-        guard id != settings.countryId else { return }
+        // A connect in progress already looked up its server; changing country now would be ignored.
+        guard phase != .connecting, id != settings.countryId else { return }
         settings.countryId = id
         settings.server = nil
         if let id {

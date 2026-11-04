@@ -148,6 +148,7 @@ struct SidebarView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(model.phase == .connecting)
                 .anchorPreference(key: MenuAnchorKey.self, value: .bounds) { [.country: $0] }
 
                 C.border.frame(height: 1)
