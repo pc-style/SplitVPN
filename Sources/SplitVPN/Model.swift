@@ -71,6 +71,15 @@ enum TokenCheck: Equatable { case idle, checking, valid(String), invalid }
 
 enum OpenMenu { case country, addApp }
 
+enum SpeedStage: Equatable { case idle, ping, download, upload, done, failed }
+
+struct SpeedResult: Equatable {
+    var stage: SpeedStage = .idle
+    var ping: Int?
+    var download: Double?
+    var upload: Double?
+}
+
 @MainActor
 final class Model: ObservableObject {
     @Published var settings: Settings { didSet { if !isPreview { save() } } }
@@ -84,6 +93,11 @@ final class Model: ObservableObject {
     @Published var offline = false
     @Published var notice: (title: String, detail: String)?
     @Published var now = Date()
+
+    @Published var speed = SpeedResult()
+    private var speedTask: Task<Void, Never>?
+    /// Identifies the current run so a cancelled one can't write results back.
+    private var speedRun: UUID?
 
     @Published var countries: [Country] = []
     @Published var latency: [Int: Int] = [:]
@@ -225,6 +239,7 @@ final class Model: ObservableObject {
 
     func connect() async {
         guard let key = privateKey else { showOnboarding = true; return }
+        cancelSpeedTest()
         cancelRequested = false
         phase = .connecting
         dropped = false
@@ -278,6 +293,7 @@ final class Model: ObservableObject {
     }
 
     func disconnect() async {
+        cancelSpeedTest()
         reconnectTask?.cancel()
         reconnectTask = nil
         do {
@@ -329,6 +345,41 @@ final class Model: ObservableObject {
         }
         if phase == .connected { Task { await connect() } }
         else if case .failed = phase { phase = .off }
+    }
+
+    // MARK: Speed test
+
+    var speedTesting: Bool { [.ping, .download, .upload].contains(speed.stage) }
+
+    func runSpeedTest() {
+        guard phase == .connected, !dropped, !speedTesting else { return }
+        let run = UUID()
+        speedRun = run
+        speed = SpeedResult(stage: .ping)
+        speedTask = Task {
+            let port = Tunnel.probePort
+            let current = { self.speedRun == run }
+            let ping = await SpeedTest.ping(port: port)
+            guard current() else { return }
+            guard let ping else { speed.stage = .failed; return }
+            speed.ping = ping
+            speed.stage = .download
+            let down = await SpeedTest.measure(port: port, upload: false) { if current() { self.speed.download = $0 } }
+            guard current() else { return }
+            speed.download = down
+            speed.stage = .upload
+            let up = await SpeedTest.measure(port: port, upload: true) { if current() { self.speed.upload = $0 } }
+            guard current() else { return }
+            speed.upload = up
+            speed.stage = down == nil && up == nil ? .failed : .done
+        }
+    }
+
+    private func cancelSpeedTest() {
+        speedRun = nil
+        speedTask?.cancel()
+        speedTask = nil
+        speed = SpeedResult()
     }
 
     // MARK: Apps
@@ -506,7 +557,7 @@ final class Model: ObservableObject {
         now = Date()
         running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
         let alive = Tunnel.isRunning
-        if phase == .connected && !alive { phase = .off; vpnIP = nil }
+        if phase == .connected && !alive { phase = .off; vpnIP = nil; cancelSpeedTest() }
         if phase == .off && alive { phase = .connected; Task { await probe() } }
     }
 
@@ -517,6 +568,7 @@ final class Model: ObservableObject {
             dropped = false
         } else if phase == .connected, Tunnel.hasProbe {
             dropped = true
+            cancelSpeedTest()
         }
     }
 

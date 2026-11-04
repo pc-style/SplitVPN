@@ -166,6 +166,8 @@ struct SidebarView: View {
             }
             .surface(16)
 
+            SpeedCard().padding(.top, 16)
+
             if let notice = model.notice {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(notice.title).font(F.body).foregroundStyle(C.text)
@@ -356,5 +358,71 @@ struct AppRow: View {
             Button("Show in Finder") { NSWorkspace.shared.selectFile(entry.path, inFileViewerRootedAtPath: "") }
             Button("Remove from List") { model.removeApp(entry.path) }
         }
+    }
+}
+
+// MARK: Speed test
+
+struct SpeedCard: View {
+    @EnvironmentObject var model: Model
+
+    var body: some View {
+        let speed = model.speed
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(spacing: 0) {
+                row("Download", value: mbps(speed.download), live: speed.stage == .download)
+                C.border.frame(height: 1)
+                row("Upload", value: mbps(speed.upload), live: speed.stage == .upload)
+                C.border.frame(height: 1)
+                row("Ping", value: speed.ping.map { "\($0) ms" }, live: speed.stage == .ping)
+            }
+            .surface(16)
+
+            HStack(spacing: 10) {
+                Button(model.speedTesting ? "Testing…" : speed.stage == .idle ? "Test speed" : "Test again") {
+                    model.runSpeedTest()
+                }
+                .buttonStyle(SecondaryButton())
+                .disabled(model.phase != .connected || model.dropped || model.speedTesting)
+                .opacity(model.phase == .connected ? 1 : 0.5)
+
+                Text(hint)
+                    .font(F.caption)
+                    .foregroundStyle(speed.stage == .failed ? C.error : C.muted)
+                    .lineLimit(2)
+            }
+        }
+    }
+
+    private var hint: String {
+        if model.phase != .connected { return "Connect to test the VPN" }
+        switch model.speed.stage {
+        case .failed: return "Couldn't reach the test server"
+        case .ping, .download, .upload: return "Through the VPN"
+        default: return "Through the VPN"
+        }
+    }
+
+    private func mbps(_ value: Double?) -> String? {
+        guard let value else { return nil }
+        return value >= 100 ? String(format: "%.0f Mbps", value) : String(format: "%.1f Mbps", value)
+    }
+
+    private func row(_ label: String, value: String?, live: Bool) -> some View {
+        HStack {
+            Text(label).font(F.body).foregroundStyle(C.muted)
+            Spacer()
+            if live && value == nil {
+                ProgressView().controlSize(.small)
+            } else {
+                Text(value ?? "—")
+                    .font(F.mono)
+                    .foregroundStyle(live ? C.accent : C.textSoft)
+                    .contentTransition(.numericText())
+                    .animation(.easeOut(duration: 0.2), value: value)
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 48)
     }
 }
